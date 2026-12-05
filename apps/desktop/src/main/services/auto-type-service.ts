@@ -190,17 +190,17 @@ async function runMacOsAction(targetPid: number, action: AutoTypeAction): Promis
 
 async function sendActionsToMacOs(actions: AutoTypeAction[]): Promise<void> {
   const targetPid = await readMacOsTargetPid();
-  const previousClipboardText = clipboard.readText();
+  const previousClipboardText = await clipboard.readText();
 
   try {
     for (const action of actions) {
       if (action.kind === 'text') {
-        clipboard.writeText(action.value);
+        await clipboard.writeText(action.value);
       }
       await runMacOsAction(targetPid, action);
     }
   } finally {
-    clipboard.writeText(previousClipboardText);
+    await clipboard.writeText(previousClipboardText);
   }
 }
 

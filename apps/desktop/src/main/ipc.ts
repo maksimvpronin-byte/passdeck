@@ -235,8 +235,8 @@ export function registerIpc(
   );
   ipcMain.handle(
     'clipboard:copy',
-    asApiHandler((request: CopySecretRequest) => {
-      clipboard.writeText(request.value);
+    asApiHandler(async (request: CopySecretRequest) => {
+      await clipboard.writeText(request.value);
       const currentValue = request.value;
       const appSettings = settings.get();
       const seconds =
@@ -247,9 +247,14 @@ export function registerIpc(
             : 0;
       if (seconds > 0) {
         const timer = setTimeout(() => {
-          if (clipboard.readText() === currentValue) {
-            clipboard.clear();
-          }
+          void clipboard
+            .readText()
+            .then((text) => {
+              if (text === currentValue) {
+                clipboard.clear();
+              }
+            })
+            .catch(() => undefined);
         }, seconds * 1000);
         timer.unref();
       }

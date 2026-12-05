@@ -1,6 +1,6 @@
 appId: com.maksimpronin.passdeck
 productName: PassDeck
-copyright: Copyright В© 2026 Maxim Pronin
+copyright: Copyright © 2026 Maxim Pronin
 directories:
   output: ../../release
   buildResources: build
@@ -32,15 +32,30 @@ mac:
     - target: dmg
       arch:
         - arm64
+        - x64
     - target: zip
       arch:
         - arm64
+        - x64
   artifactName: PassDeck-${version}-${arch}.${ext}
   category: public.app-category.productivity
   icon: build/icon.icns
   hardenedRuntime: false
   gatekeeperAssess: false
-  identity: null
+  identity: '-'
   extendInfo:
     NSAppleEventsUsageDescription: PassDeck uses System Events only to type the selected credentials into the active application.
+linux:
+  target:
+    - target: deb
+      arch:
+        - x64
+  artifactName: PassDeck-${version}-linux-${arch}.${ext}
+  executableName: passdeck
+  syncDesktopName: true
+  category: Utility
+  icon: build/icon.png
+deb:
+  packageName: passdeck
+  maintainer: Maxim Pronin <239639636+maksimvpronin-byte@users.noreply.github.com>
 publish: null

@@ -23,6 +23,7 @@
     "verify:release-gates": "node scripts/verify-release-gates.cjs",
     "package:win": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build-portable-windows.ps1",
     "package:mac": "npm run build -w @passdeck/shared && npm run package:mac -w @passdeck/desktop",
+    "package:linux": "npm run build -w @passdeck/shared && npm run package:linux -w @passdeck/desktop",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
@@ -38,8 +39,8 @@
   },
   "overrides": {
     "kdbxweb": {
-      "@xmldom/xmldom": "0.8.13"
-    },
-    "shell-quote": "1.9.0"
+      "@xmldom/xmldom": "0.8.15",
+      "fflate": "0.7.5"
+    }
   }
 }

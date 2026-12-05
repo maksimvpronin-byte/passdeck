@@ -5,7 +5,7 @@
 Canonical PassDeck Windows portable builder.
 .DESCRIPTION
 Uses one orchestration path for validation, tests, build and electron-builder packaging.
-The final release directory contains only one portable EXE.
+Stages Windows packaging separately and puts the portable EXE in release.
 #>
 
 [CmdletBinding()]
@@ -89,28 +89,10 @@ function Test-NpmDependenciesReady {
     return $true
 }
 
-function Stop-PassDeckProcesses {
-    param([Parameter(Mandatory = $true)][string]$Root)
-
-    $SelfPid = $PID
-    try {
-        Get-CimInstance Win32_Process | Where-Object {
-            $_.ProcessId -ne $SelfPid -and
-            $_.Name -in @("PassDeck.exe", "electron.exe") -and
-            ($_.CommandLine -like "*$Root*" -or $_.CommandLine -like "*PassDeck-Portable*")
-        } | ForEach-Object {
-            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-        }
-    }
-    catch {
-        Write-Host "Process inspection skipped: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-}
-
 $Root = Split-Path -Parent $PSScriptRoot
 $DesktopDir = Join-Path $Root "apps\desktop"
 $ReleaseDir = Join-Path $Root "release"
-$LegacyReleaseDir = Join-Path $DesktopDir "release"
+$BuildDir = Join-Path $ReleaseDir ".win-build-$([guid]::NewGuid().ToString('N'))"
 
 try {
     if ($env:OS -ne "Windows_NT") {
@@ -155,12 +137,6 @@ try {
     }
     Write-Ok "npm build tools OK."
 
-    Write-Step "Cleaning release output"
-    Stop-PassDeckProcesses -Root $Root
-    Start-Sleep -Milliseconds 300
-    Remove-Item -LiteralPath $ReleaseDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $LegacyReleaseDir -Recurse -Force -ErrorAction SilentlyContinue
-
     Write-Step "Building shared package"
     Invoke-Native -FilePath "npm.cmd" -Arguments @("run", "build", "-w", "@passdeck/shared")
 
@@ -181,33 +157,22 @@ try {
     Invoke-Native -FilePath "npm.cmd" -Arguments @("run", "build", "-w", "@passdeck/desktop")
 
     Write-Step "Building Windows portable package"
+    New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
     Push-Location $DesktopDir
     try {
-        Invoke-Native -FilePath "npm.cmd" -Arguments @("run", "dist:win")
+        Invoke-Native -FilePath "npm.cmd" -Arguments @("run", "dist:win", "--", "--config.directories.output=$BuildDir")
     }
     finally {
         Pop-Location
     }
 
     $ArtifactName = "PassDeck-Portable-$Version-x64.exe"
-    $ArtifactPath = Join-Path $ReleaseDir $ArtifactName
+    $ArtifactPath = Join-Path $BuildDir $ArtifactName
     if (-not (Test-Path -LiteralPath $ArtifactPath)) {
         throw "Portable artifact was not produced: $ArtifactPath"
     }
 
-    Write-Step "Cleaning temporary packaging output"
-    Get-ChildItem -LiteralPath $ReleaseDir -Force | Where-Object {
-        $_.FullName -ne $ArtifactPath
-    } | Remove-Item -Recurse -Force
-    Remove-Item -LiteralPath $LegacyReleaseDir -Recurse -Force -ErrorAction SilentlyContinue
-
-    $PortableFiles = @(Get-ChildItem -LiteralPath $ReleaseDir -File -Filter "*.exe")
-    if ($PortableFiles.Count -ne 1 -or $PortableFiles[0].FullName -ne $ArtifactPath) {
-        throw "Release validation failed: exactly one portable EXE must remain in release."
-    }
-    if (Test-Path -LiteralPath $LegacyReleaseDir) {
-        throw "Legacy release directory still exists: $LegacyReleaseDir"
-    }
+    Move-Item -LiteralPath $ArtifactPath -Destination (Join-Path $ReleaseDir $ArtifactName) -Force
 
     Write-Host ""
     Write-Host "PassDeck portable build completed successfully." -ForegroundColor Green
@@ -218,4 +183,7 @@ catch {
     Write-Host "PassDeck portable build failed." -ForegroundColor Red
     Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
+}
+finally {
+    Remove-Item -LiteralPath $BuildDir -Recurse -Force -ErrorAction SilentlyContinue
 }

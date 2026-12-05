@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="$(node -p "require('./package.json').version")"
-echo "=== PassDeck ${VERSION} macOS ARM build ==="
+echo "=== PassDeck ${VERSION} macOS build ==="
 
 command -v node >/dev/null 2>&1 || { echo "Node.js 22 LTS не найден" >&2; exit 1; }
 command -v npm >/dev/null 2>&1 || { echo "npm не найден" >&2; exit 1; }
@@ -30,8 +30,5 @@ npm run typecheck
 npm run test
 npm run package:mac
 
-mkdir -p release
-find apps/desktop/release -maxdepth 1 -type f \( -name "PassDeck-${VERSION}-arm64.dmg" -o -name "PassDeck-${VERSION}-arm64.zip" \) -exec cp -f {} release/ \;
-
 echo "Готово. Результаты находятся в release/."
-echo "Сборка не подписана и не notarized; macOS может показать предупреждение Gatekeeper."
+echo "Сборка подписана ad hoc и не заверена Apple."

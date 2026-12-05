@@ -3,6 +3,8 @@
   "version": "0.2.15",
   "private": true,
   "description": "PassDeck desktop application",
+  "homepage": "https://github.com/maksimvpronin-byte/passdeck",
+  "desktopName": "passdeck.desktop",
   "license": "MIT",
   "main": "dist/main/index.js",
   "scripts": {
@@ -19,7 +21,8 @@
     "test": "vitest run --config vitest.config.ts",
     "test:watch": "vitest --config vitest.config.ts",
     "package:win": "npm run dist:win",
-    "package:mac": "npm run build && electron-builder --config electron-builder.yml --mac dmg zip --arm64 --publish never",
+    "package:mac": "npm run build && electron-builder --config electron-builder.yml --mac --publish never",
+    "package:linux": "npm run build && electron-builder --config electron-builder.yml --linux --publish never",
     "dist:win": "electron-builder --config electron-builder.yml --win portable --x64 --publish never"
   },
   "dependencies": {
@@ -33,9 +36,9 @@
     "@types/react": "19.2.11",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.3",
-    "concurrently": "10.0.3",
+    "concurrently": "10.1.0",
     "cross-env": "10.0.0",
-    "electron": "42.5.0",
+    "electron": "45.6.1",
     "electron-builder": "26.15.3",
     "vite": "8.1.0",
     "vitest": "4.1.9",

@@ -2,6 +2,8 @@
 
 PassDeck — локальный portable-менеджер паролей для файлов KeePass `.kdbx`.
 
+[Скачать PassDeck для Windows, macOS и Linux](https://github.com/maksimvpronin-byte/passdeck/releases/latest).
+
 Приложение построено на Electron, React, TypeScript, Vite и Node.js. Отдельного backend-процесса нет. Криптография, KDBX и файловые операции выполняются в main-процессе Electron, а renderer использует ограниченный типизированный IPC API.
 
 ## Возможности версии 0.2.15
@@ -31,19 +33,19 @@ PassDeck — локальный portable-менеджер паролей для 
 - macOS Auto-Type через глобальную комбинацию `⌘ Command + ⌥ Option + A`;
 - Auto-Type без окна подтверждения и без принудительного восстановления, активации или изменения размера целевого окна;
 - разблокировка на macOS через Touch ID после ввода мастер-пароля;
-- единый канонический Windows-сборщик и один portable EXE.
+- дистрибутивы для Windows, macOS и Linux.
 
 История версий записей, корзина, перенос групп и `Save As` намеренно не входят в пользовательский интерфейс PassDeck.
 
-Полный технический контракт находится в [PROJECT_PROMPT.md](PROJECT_PROMPT.md). Результаты проверки сборки зафиксированы в [BUILD_VALIDATION.md](BUILD_VALIDATION.md).
+Полный технический контракт находится в [PROJECT_PROMPT.md](PROJECT_PROMPT.md). Проверка Windows-сборки 0.2.0 описана в [BUILD_VALIDATION.md](BUILD_VALIDATION.md).
 
 ## Требования
 
-- Windows 10/11 x64;
-- Node.js 22 LTS;
-- npm 10 или новее.
+- Windows 10/11 x64: переносимый `.exe`;
+- macOS 13 или новее, Apple Silicon и Intel: `.dmg` и `.zip`;
+- Linux x64, Debian и Ubuntu: пакет `.deb`.
 
-Конфигурация macOS ARM подготовлена для локальной сборки и проверки.
+Для сборки и разработки нужны Node.js 22 (от 22.12) и npm 10 или новее.
 
 ## Разработка
 
@@ -82,7 +84,13 @@ npm audit --audit-level=high
 release\PassDeck-Portable-0.2.15-x64.exe
 ```
 
-Сборщик использует существующий `node_modules`. Для явной установки зависимостей используйте параметр `-InstallNpmDeps`. Проверки, компиляция и упаковка выполняются по одной цепочке. После упаковки временный каталог `win-unpacked` удаляется, а в `release` остаётся один portable EXE.
+Сборщик использует существующий `node_modules`. Для установки недостающих зависимостей используйте параметр `-InstallNpmDeps`. Проверки, компиляция и упаковка выполняются по одной цепочке. Сборщик сохраняет переносимый EXE в `release` и удаляет свой временный каталог.
+
+## Сборка для macOS и Linux
+
+На macOS выполните `npm ci` и `npm run package:mac`. Образы DMG и ZIP для Apple Silicon (`arm64`) и Intel (`x64`) появятся в `release`. Приложение имеет локальную подпись ad hoc и поставляется без нотариального заверения Apple.
+
+На Linux выполните `npm ci` и `npm run package:linux`. Пакет `PassDeck-0.2.15-linux-amd64.deb` появится в `release`. Для установки используйте `sudo apt install ./PassDeck-0.2.15-linux-amd64.deb` из каталога с пакетом. Auto-Type доступен на Windows и macOS, Touch ID — на совместимых Mac.
 
 ## Перемещение записей
 
@@ -136,7 +144,7 @@ PassDeck-Demo-2026!
 
 ## Portable-данные
 
-Рядом с portable-приложением используется папка:
+Windows-версия хранит данные в папке `data` рядом с переносимым EXE. На macOS и Linux папка `data` находится в каталоге данных приложения для текущего пользователя.
 
 ```text
 data/

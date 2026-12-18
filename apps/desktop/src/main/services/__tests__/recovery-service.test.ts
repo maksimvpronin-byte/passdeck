@@ -10,13 +10,22 @@ async function createRecoveryService(delayMs = 1) {
   const root = await mkdtemp(path.join(tmpdir(), 'passdeck-recovery-test-'));
   temporaryDirectories.push(root);
   const recoveryDir = path.join(root, 'recovery');
-  return { root, recoveryDir, service: new RecoveryService(recoveryDir, delayMs) };
-}
-
-function waitForTimer(): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, 20);
+  let signalWrite!: () => void;
+  let signalFailure!: (error: unknown) => void;
+  const written = new Promise<void>((resolve, reject) => {
+    signalWrite = resolve;
+    signalFailure = reject;
   });
+  const service = new RecoveryService(recoveryDir, delayMs, async (write) => {
+    try {
+      await write();
+      signalWrite();
+    } catch (error) {
+      signalFailure(error);
+      throw error;
+    }
+  });
+  return { root, service, written };
 }
 
 afterEach(async () => {
@@ -29,7 +38,7 @@ afterEach(async () => {
 
 describe('RecoveryService', () => {
   it('writes a single encrypted recovery snapshot and metadata', async () => {
-    const { root, service } = await createRecoveryService();
+    const { root, service, written } = await createRecoveryService();
     const sourcePath = path.join(root, 'Demo.kdbx');
 
     service.schedule(sourcePath, { mtimeMs: 100, size: 42 }, () =>
@@ -39,7 +48,7 @@ describe('RecoveryService', () => {
       Promise.resolve(Buffer.from('ignored')),
     );
 
-    await waitForTimer();
+    await written;
 
     const recoveries = await service.list();
     expect(recoveries).toHaveLength(1);
@@ -51,11 +60,11 @@ describe('RecoveryService', () => {
   });
 
   it('clears pending and written recovery files', async () => {
-    const { root, service } = await createRecoveryService();
+    const { root, service, written } = await createRecoveryService();
     const sourcePath = path.join(root, 'Demo.kdbx');
 
     service.schedule(sourcePath, undefined, () => Promise.resolve(Buffer.from('encrypted-kdbx')));
-    await waitForTimer();
+    await written;
     expect(await service.list()).toHaveLength(1);
 
     await service.clear(sourcePath);

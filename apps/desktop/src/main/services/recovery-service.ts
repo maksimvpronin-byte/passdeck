@@ -22,6 +22,7 @@ export class RecoveryService {
   constructor(
     private readonly recoveryDir: string,
     private readonly delayMs = 60_000,
+    private readonly serialize: (task: () => Promise<void>) => Promise<void> = (task) => task(),
   ) {}
 
   schedule(
@@ -34,10 +35,11 @@ export class RecoveryService {
     }
 
     const timer = setTimeout(() => {
-      this.jobs.delete(sourcePath);
-      void this.writeRecovery(sourcePath, sourceFingerprint, createEncryptedSnapshot).catch(
-        () => undefined,
-      );
+      void this.serialize(async () => {
+        if (this.jobs.get(sourcePath)?.timer !== timer) return;
+        this.jobs.delete(sourcePath);
+        await this.writeRecovery(sourcePath, sourceFingerprint, createEncryptedSnapshot);
+      }).catch(() => undefined);
     }, this.delayMs);
     timer.unref();
     this.jobs.set(sourcePath, { timer });

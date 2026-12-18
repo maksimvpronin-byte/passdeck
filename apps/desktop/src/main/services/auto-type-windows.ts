@@ -1,40 +1,22 @@
-import {
-  escapeSendKeysLiteral,
-  type AutoTypeAction,
-} from './auto-type-sequence';
+import { escapeSendKeysLiteral, type AutoTypeAction } from './auto-type-sequence';
 
-export const AUTO_TYPE_TARGET_CHANGED_MARKER =
-  '__PASSDECK_TARGET_CHANGED__';
+export const AUTO_TYPE_TARGET_CHANGED_MARKER = '__PASSDECK_TARGET_CHANGED__';
 
-function textActionScript(value: string): string {
-  const escaped = escapeSendKeysLiteral(value);
-  const encoded = Buffer.from(escaped, 'utf8').toString('base64');
-
-  return [
-    `$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`,
-    '[System.Windows.Forms.SendKeys]::SendWait($text)',
-  ].join('\n');
-}
-
-export function buildAutoTypeWindowsScript(
+export function encodeWindowsAutoTypeInput(
   targetHandle: number,
   actions: AutoTypeAction[],
 ): string {
-  const actionScript = actions
-    .map((action) => {
-      if (action.kind === 'text') {
-        return textActionScript(action.value);
-      }
+  return JSON.stringify({
+    targetHandle,
+    actions: actions.map((action) => action.kind === 'text'
+      ? { kind: 'text', value: Buffer.from(escapeSendKeysLiteral(action.value), 'utf8').toString('base64') }
+      : action),
+  });
+}
 
-      if (action.kind === 'delay') {
-        return `Start-Sleep -Milliseconds ${action.milliseconds}`;
-      }
-
-      return `[System.Windows.Forms.SendKeys]::SendWait('{${action.value}}')`;
-    })
-    .join('\nStart-Sleep -Milliseconds 40\n');
-
-  return String.raw`
+// This script is static: only the stdin pipe carries credentials.
+export const AUTO_TYPE_WINDOWS_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @'
 using System;
@@ -45,14 +27,28 @@ public static class PassDeckNative {
 }
 '@
 
-$target = [IntPtr]::new(${targetHandle})
-$current = [PassDeckNative]::GetForegroundWindow()
+$inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$target = [IntPtr]::new([long]$inputData.targetHandle)
 
-if ($current -ne $target) {
-  Write-Output '${AUTO_TYPE_TARGET_CHANGED_MARKER}'
-  exit 0
+foreach ($action in $inputData.actions) {
+  if ([PassDeckNative]::GetForegroundWindow() -ne $target) {
+    Write-Output '__PASSDECK_TARGET_CHANGED__'
+    exit 0
+  }
+
+  switch ($action.kind) {
+    'text' {
+      $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($action.value))
+      [System.Windows.Forms.SendKeys]::SendWait($text)
+    }
+    'key' {
+      if ($action.value -eq 'TAB') { [System.Windows.Forms.SendKeys]::SendWait('{TAB}') }
+      elseif ($action.value -eq 'ENTER') { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') }
+      else { throw 'Unknown Auto-Type key' }
+    }
+    'delay' { Start-Sleep -Milliseconds ([int]$action.milliseconds) }
+    default { throw 'Unknown Auto-Type action' }
+  }
+  Start-Sleep -Milliseconds 40
 }
-
-${actionScript}
 `;
-}

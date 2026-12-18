@@ -1,5 +1,5 @@
 import { app, safeStorage, systemPreferences } from 'electron';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
@@ -33,8 +33,15 @@ export class ElectronTouchIdSecretStore implements TouchIdSecretStore {
   async storePassword(filePath: string, password: string): Promise<void> {
     await systemPreferences.promptTouchID('Включить разблокировку PassDeck через Touch ID');
     const encrypted = safeStorage.encryptString(password);
-    await fs.mkdir(this.storageDir(), { recursive: true });
-    await fs.writeFile(this.passwordFile(filePath), encrypted);
+    await fs.mkdir(this.storageDir(), { recursive: true, mode: 0o700 });
+    const target = this.passwordFile(filePath);
+    const pending = `${target}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(pending, encrypted, { flag: 'wx', mode: 0o600 });
+      await fs.rename(pending, target);
+    } finally {
+      await fs.rm(pending, { force: true }).catch(() => undefined);
+    }
   }
 
   async getPassword(filePath: string): Promise<string> {

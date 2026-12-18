@@ -62,6 +62,21 @@ export function SettingsModal({ settings, onUpdate, onClose }: SettingsModalProp
         </label>
         <section className="autotype-help">
           <div className="autotype-help-title">Auto-Type</div>
+          {/Macintosh/.test(navigator.userAgent) ? (
+            <label>
+              <span>Разрешить Auto-Type на macOS</span>
+              <select
+                value={settings.macAutoTypeEnabled ? 'on' : 'off'}
+                onChange={(event) =>
+                  onUpdate({ macAutoTypeEnabled: event.target.value === 'on' })
+                }
+              >
+                <option value="off">Выключено</option>
+                <option value="on">Разрешить</option>
+              </select>
+              <span>Ввод идёт в активное окно, не через буфер обмена.</span>
+            </label>
+          ) : null}
           <div className="autotype-help-sequence">
             Windows: Ctrl+Alt+A
             <br />

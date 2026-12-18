@@ -1,5 +1,5 @@
 import { clipboard, dialog, ipcMain } from 'electron';
-import type { IpcMainInvokeEvent } from 'electron';
+import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import type {
   AppSettings,
   ApiResult,
@@ -14,6 +14,7 @@ import type {
 } from '@passdeck/shared';
 import type { AutoTypeService } from './services/auto-type-service';
 import type { DatabaseService } from './services/database-service';
+import { requireTrustedIpcSender } from './services/ipc-trust';
 import { toApiError } from './services/errors';
 import type { SettingsStore } from './services/settings-store';
 import { TouchIdService } from './services/touch-id-service';
@@ -36,24 +37,36 @@ export function registerIpc(
   settings: SettingsStore,
   databases: DatabaseService,
   autoType: AutoTypeService,
+  getTrustedContents: () => WebContents | undefined,
+  rendererUrl: string,
   onSettingsUpdated?: (settings: AppSettings) => void,
 ): void {
   const touchId = new TouchIdService();
+  const handle = <Result, Args extends unknown[]>(
+    channel: string,
+    callback: (event: IpcMainInvokeEvent, ...args: Args) => Result,
+  ): void => {
+    ipcMain.handle(channel, (event, ...args: Args) => {
+      requireTrustedIpcSender(event, getTrustedContents(), rendererUrl);
+      return callback(event, ...args);
+    });
+  };
 
-  ipcMain.handle(
+  handle(
     'touchid:status',
     asApiHandler((filePath?: string) => touchId.status(filePath)),
   );
 
-  ipcMain.handle(
+  handle(
     'touchid:store-password',
-    asApiHandler(async (filePath: string, password: string) => {
+    asApiHandler(async (sessionId: string, password: string) => {
+      const filePath = await databases.verifyMasterPassword(sessionId, password);
       await touchId.storePassword(filePath, password);
       return null;
     }),
   );
 
-  ipcMain.handle(
+  handle(
     'touchid:forget',
     asApiHandler(async (filePath: string) => {
       await touchId.forget(filePath);
@@ -61,7 +74,7 @@ export function registerIpc(
     }),
   );
 
-  ipcMain.handle(
+  handle(
     'touchid:open',
     asApiHandler(async (filePath: string) => {
       const password = await touchId.getPassword(filePath);
@@ -69,7 +82,7 @@ export function registerIpc(
     }),
   );
 
-  ipcMain.handle(
+  handle(
     'touchid:unlock',
     asApiHandler(async (sessionId: string) => {
       const currentView = databases.getView(sessionId);
@@ -78,14 +91,14 @@ export function registerIpc(
     }),
   );
 
-  ipcMain.handle('settings:get', () => settings.get());
-  ipcMain.handle('settings:update', async (_event, patch: Partial<AppSettings>) => {
+  handle('settings:get', () => settings.get());
+  handle('settings:update', async (_event, patch: Partial<AppSettings>) => {
     const next = await settings.update(patch);
     onSettingsUpdated?.(next);
     return next;
   });
 
-  ipcMain.handle('dialog:open', async () => {
+  handle('dialog:open', async () => {
     const result = await dialog.showOpenDialog({
       title: 'Открыть базу KDBX',
       properties: ['openFile', 'multiSelections'],
@@ -94,7 +107,7 @@ export function registerIpc(
     return result.canceled ? [] : result.filePaths;
   });
 
-  ipcMain.handle('dialog:create', async (_event, defaultName: string) => {
+  handle('dialog:create', async (_event, defaultName: string) => {
     const result = await dialog.showSaveDialog({
       title: 'Создать базу KDBX',
       defaultPath: defaultName,
@@ -104,92 +117,82 @@ export function registerIpc(
     return result.canceled ? null : (result.filePath ?? null);
   });
 
-  ipcMain.handle('database:list', () => databases.listViews());
-  ipcMain.handle(
+  handle('database:list', () => databases.listViews());
+  handle(
     'database:get',
     asApiHandler((sessionId: string) => databases.getView(sessionId)),
   );
-  ipcMain.handle(
+  handle(
     'database:open',
-    asApiHandler(async (request: OpenDatabaseRequest) => {
-      const view = await databases.openDatabase(request);
-      if ('password' in request && typeof request.password === 'string') {
-        void touchId.storePassword(view.path, request.password).catch(() => undefined);
-      }
-      return view;
-    }),
+    asApiHandler((request: OpenDatabaseRequest) => databases.openDatabase(request)),
   );
-  ipcMain.handle(
+  handle(
     'database:create',
     asApiHandler((request: CreateDatabaseRequest) => databases.createDatabase(request)),
   );
-  ipcMain.handle(
+  handle(
     'database:save',
     asApiHandler((sessionId: string) => databases.saveDatabase(sessionId)),
   );
-  ipcMain.handle(
+  handle(
     'database:save-entry',
     asApiHandler((request: SaveEntryRequest) => databases.saveEntry(request)),
   );
-  ipcMain.handle(
+  handle(
     'database:delete-entry',
     asApiHandler((sessionId: string, entryId: string) => databases.deleteEntry(sessionId, entryId)),
   );
-  ipcMain.handle(
+  handle(
     'database:create-group',
     asApiHandler((request: CreateGroupRequest) => databases.createGroup(request)),
   );
-  ipcMain.handle(
+  handle(
     'database:delete-group',
     asApiHandler((sessionId: string, groupId: string) => databases.deleteGroup(sessionId, groupId)),
   );
-  ipcMain.handle(
+  handle(
     'database:move-entry',
     asApiHandler((request: MoveEntryRequest) => databases.moveEntry(request)),
   );
-  ipcMain.handle(
+  handle(
     'database:move-group',
     asApiHandler((request: MoveGroupRequest) => databases.moveGroup(request)),
   );
 
-  ipcMain.handle(
+  handle(
     'database:lock',
     asApiHandler((sessionId: string) => databases.lockDatabase(sessionId)),
   );
-  ipcMain.handle(
+  handle(
     'database:unlock',
-    asApiHandler(async (sessionId: string, password: string) => {
-      const view = await databases.unlockDatabase(sessionId, password);
-      void touchId.storePassword(view.path, password).catch(() => undefined);
-      return view;
-    }),
+    asApiHandler((sessionId: string, password: string) => databases.unlockDatabase(sessionId, password)),
   );
-  ipcMain.handle(
+  handle(
     'database:close',
     asApiHandler(async (sessionId: string) => {
       await databases.closeDatabase(sessionId);
       return null;
     }),
   );
-  ipcMain.handle(
+  handle(
     'database:force-read-write',
     asApiHandler((sessionId: string) => databases.forceReadWrite(sessionId)),
   );
-  ipcMain.handle(
+  handle(
     'database:reveal-password',
     asApiHandler((sessionId: string, entryId: string) =>
       databases.revealPassword(sessionId, entryId),
     ),
   );
 
-  ipcMain.handle(
+  handle(
     'database:reveal-custom-field',
     asApiHandler((sessionId: string, entryId: string, key: string) =>
       databases.revealCustomField(sessionId, entryId, key),
     ),
   );
 
-  ipcMain.handle(
+  handle(
     'database:add-attachments',
     asApiHandler(async (sessionId: string, entryId: string) => {
       const result = await dialog.showOpenDialog({
@@ -203,7 +206,7 @@ export function registerIpc(
     }),
   );
 
-  ipcMain.handle(
+  handle(
     'database:export-attachment',
     asApiHandler(async (sessionId: string, entryId: string, name: string) => {
       const result = await dialog.showSaveDialog({
@@ -219,21 +222,21 @@ export function registerIpc(
     }),
   );
 
-  ipcMain.handle(
+  handle(
     'database:delete-attachment',
     asApiHandler((sessionId: string, entryId: string, name: string) =>
       databases.deleteAttachment(sessionId, entryId, name),
     ),
   );
 
-  ipcMain.handle(
+  handle(
     'autotype:set-selection',
     asApiHandler((selection: AutoTypeSelection) => {
       autoType.setSelection(selection);
       return null;
     }),
   );
-  ipcMain.handle(
+  handle(
     'clipboard:copy',
     asApiHandler(async (request: CopySecretRequest) => {
       await clipboard.writeText(request.value);
@@ -262,14 +265,10 @@ export function registerIpc(
     }),
   );
 
-  ipcMain.handle(
+  handle(
     'app:lock-all',
     asApiHandler(async () => {
-      for (const view of databases.listViews()) {
-        if (!view.locked) {
-          await databases.lockDatabase(view.sessionId);
-        }
-      }
+      await databases.lockAll();
       return null;
     }),
   );

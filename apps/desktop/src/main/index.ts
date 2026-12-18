@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell, Tray, Menu } from 'electron';
 import type { Rectangle } from 'electron';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   AUTO_TYPE_SHORTCUT_LABEL,
   AutoTypeService,
@@ -8,7 +9,9 @@ import {
 import { DatabaseService } from './services/database-service';
 import { SettingsStore } from './services/settings-store';
 import { registerIpc } from './ipc';
+import { requireTrustedIpcSender } from './services/ipc-trust';
 import { toApiError } from './services/errors';
+import { resolveRendererDevUrl } from './services/renderer-url';
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -21,6 +24,13 @@ let windowBoundsPersistTimer: NodeJS.Timeout | null = null;
 
 const gotLock = app.requestSingleInstanceLock();
 const WINDOW_BOUNDS_PERSIST_DELAY_MS = 500;
+
+const rendererPath = path.join(__dirname, '../renderer/index.html');
+const rendererDevUrl = resolveRendererDevUrl(
+  app.isPackaged, process.env.NODE_ENV, process.env.VITE_DEV_SERVER_URL,
+);
+const rendererUrl = rendererDevUrl ?? pathToFileURL(rendererPath).href;
+const getTrustedContents = () => mainWindow?.webContents;
 
 function createWindow(): BrowserWindow {
   const bounds = settings.get().windowBounds;
@@ -52,6 +62,7 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' };
   });
   window.webContents.on('will-navigate', (event) => event.preventDefault());
+  window.webContents.on('will-redirect', (event) => event.preventDefault());
 
   window.once('ready-to-show', () => window.show());
   window.on('resize', () => scheduleWindowBoundsPersist(window));
@@ -70,11 +81,10 @@ function createWindow(): BrowserWindow {
     void gracefulQuit();
   });
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
-  if (devUrl) {
-    void window.loadURL(devUrl);
+  if (rendererDevUrl) {
+    void window.loadURL(rendererDevUrl);
   } else {
-    void window.loadFile(path.join(__dirname, '../renderer/index.html'));
+    void window.loadFile(rendererPath);
   }
 
   return window;
@@ -139,12 +149,12 @@ function createTray(): void {
       {
         label: 'Заблокировать все базы',
         click: () => {
-          void Promise.all(
-            databases
-              .listViews()
-              .filter((view) => !view.locked)
-              .map((view) => databases.lockDatabase(view.sessionId)),
-          );
+          void databases.lockAll().catch((error: unknown) => {
+            const result = toApiError(error);
+            dialog.showErrorBox('PassDeck', result.error?.message ?? 'Не удалось сохранить базу.');
+          }).finally(() => {
+            mainWindow?.webContents.send('database:locked');
+          });
         },
       },
       { type: 'separator' },
@@ -220,13 +230,14 @@ if (!gotLock) {
     settings = new SettingsStore();
     await settings.init();
     databases = new DatabaseService(settings);
-    autoType = new AutoTypeService(databases, () => mainWindow);
+    autoType = new AutoTypeService(databases, () => mainWindow, () => settings.get().macAutoTypeEnabled);
     if (settings.get().restoreTabs) {
       await databases.restoreLockedTabs(settings.get().lastOpenDatabases);
     }
-    registerIpc(settings, databases, autoType, syncTray);
-    ipcMain.handle('app:quit', async () => {
+    registerIpc(settings, databases, autoType, getTrustedContents, rendererUrl, syncTray);
+    ipcMain.handle('app:quit', async (event) => {
       try {
+        requireTrustedIpcSender(event, getTrustedContents(), rendererUrl);
         await gracefulQuit();
         return { ok: true, data: null };
       } catch (error) {

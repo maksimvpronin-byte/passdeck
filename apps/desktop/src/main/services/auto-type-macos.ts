@@ -1,185 +1,65 @@
 import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { app } from 'electron';
 
 import type { AutoTypeAction } from './auto-type-sequence';
+import { PassDeckError } from './errors';
 
-export const AUTO_TYPE_MAC_SUCCESS_MARKER = '__PASSDECK_AUTOTYPE_OK__';
-export const AUTO_TYPE_MAC_TARGET_CHANGED_MARKER =
-  '__PASSDECK_TARGET_CHANGED__';
-export const AUTO_TYPE_MAC_SELF_TARGET_MARKER = '__PASSDECK_SELF_TARGET__';
-export const AUTO_TYPE_MAC_NO_TARGET_MARKER = '__PASSDECK_NO_TARGET__';
-export const AUTO_TYPE_MAC_TARGET_PID_PREFIX = '__PASSDECK_TARGET_PID__:';
+const MAX_INPUT = 512 * 1024;
+const MAX_OUTPUT = 1024;
 
-const MAX_OUTPUT_BYTES = 1024 * 1024;
-const SCRIPT_TIMEOUT_MS = 15_000;
-const SYSTEM_EVENTS_APPLICATION =
-  "Application('/System/Library/CoreServices/System Events.app')";
-
-function actionScript(action: AutoTypeAction): string {
-  if (action.kind === 'text') {
-    return [
-      'assertTarget();',
-      "systemEvents.keystroke('v', { using: 'command down' });",
-      'delay(0.08);',
-    ].join('\n');
-  }
-
-  if (action.kind === 'delay') {
-    return [
-      'assertTarget();',
-      `delay(${(action.milliseconds / 1000).toFixed(3)});`,
-    ].join('\n');
-  }
-
-  const keyCode = action.value === 'TAB' ? 48 : 36;
-  return ['assertTarget();', `systemEvents.keyCode(${keyCode});`].join('\n');
-}
-
-export function buildAutoTypeMacOsTargetScript(
-  passDeckProcessId: number,
-): string {
-  return String.raw`
-const systemEvents = ${SYSTEM_EVENTS_APPLICATION};
-
-function frontmostPid() {
-  const processes = systemEvents.applicationProcesses.whose({
-    frontmost: true,
-  })();
-
-  if (!processes || processes.length === 0) {
-    return 0;
-  }
-
-  return Number(processes[0].unixId());
-}
-
-function run() {
-  const targetPid = frontmostPid();
-
-  if (!targetPid) {
-    return '${AUTO_TYPE_MAC_NO_TARGET_MARKER}';
-  }
-
-  if (targetPid === ${passDeckProcessId}) {
-    return '${AUTO_TYPE_MAC_SELF_TARGET_MARKER}';
-  }
-
-  return '${AUTO_TYPE_MAC_TARGET_PID_PREFIX}' + targetPid;
-}
-`;
-}
-
-export function buildAutoTypeMacOsScript(
-  targetProcessId: number,
-  actions: AutoTypeAction[],
-): string {
-  const actionLines = actions
-    .map(actionScript)
-    .join('\ndelay(0.04);\n');
-
-  return String.raw`
-const systemEvents = ${SYSTEM_EVENTS_APPLICATION};
-const targetPid = ${targetProcessId};
-
-function frontmostPid() {
-  const processes = systemEvents.applicationProcesses.whose({
-    frontmost: true,
-  })();
-
-  if (!processes || processes.length === 0) {
-    return 0;
-  }
-
-  return Number(processes[0].unixId());
-}
-
-function assertTarget() {
-  if (frontmostPid() !== targetPid) {
-    throw new Error('${AUTO_TYPE_MAC_TARGET_CHANGED_MARKER}');
-  }
-}
-
-function run() {
-  try {
-${actionLines
-  .split('\n')
-  .map((line) => `    ${line}`)
-  .join('\n')}
-  } catch (error) {
-    if (String(error).includes('${AUTO_TYPE_MAC_TARGET_CHANGED_MARKER}')) {
-      return '${AUTO_TYPE_MAC_TARGET_CHANGED_MARKER}';
-    }
-    throw error;
-  }
-
-  return '${AUTO_TYPE_MAC_SUCCESS_MARKER}';
-}
-`;
-}
-
-export function runAutoTypeMacOsScript(script: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn('/usr/bin/osascript', ['-l', 'JavaScript'], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-
-    const finish = (error?: Error): void => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      clearTimeout(timer);
-
-      if (error) {
-        reject(error);
-      } else {
-        resolve(stdout.trim());
-      }
-    };
-
-    const append = (current: string, chunk: Buffer | string): string => {
-      const next = current + chunk.toString();
-      if (Buffer.byteLength(next, 'utf8') > MAX_OUTPUT_BYTES) {
-        child.kill('SIGKILL');
-        finish(new Error('Вывод macOS Auto-Type превысил допустимый размер.'));
-      }
-      return next;
-    };
-
-    child.stdout.on('data', (chunk: Buffer | string) => {
-      stdout = append(stdout, chunk);
-    });
-
-    child.stderr.on('data', (chunk: Buffer | string) => {
-      stderr = append(stderr, chunk);
-    });
-
-    child.on('error', (error) => finish(error));
-
-    child.on('close', (code) => {
-      if (code === 0) {
-        finish();
-        return;
-      }
-
-      finish(
-        new Error(
-          stderr.trim() ||
-            `osascript завершился с кодом ${code ?? 'unknown'}.`,
-        ),
+export function macNativeFailure(status: string): PassDeckError {
+  switch (status) {
+    case 'PERMISSION_REQUIRED':
+      return new PassDeckError(
+        'AUTO_TYPE_PERMISSION',
+        'Разрешите PassDeck управление в «Системные настройки → Конфиденциальность и безопасность → Универсальный доступ».',
       );
-    });
+    case 'NO_TARGET_WINDOW':
+      return new PassDeckError('AUTO_TYPE_TARGET', 'Перейдите в целевое окно и повторите Auto-Type.');
+    case 'TARGET_CHANGED':
+      return new PassDeckError('AUTO_TYPE_TARGET_CHANGED', 'Активное окно сменилось. Ввод остановлен.');
+    default:
+      return new PassDeckError('AUTO_TYPE_FAILED', 'Не удалось отправить события Auto-Type в macOS.');
+  }
+}
 
+export function runNativeAutoTypeMacOs(actions: AutoTypeAction[]): Promise<void> {
+  const input = JSON.stringify({ ownerPid: process.pid, actions });
+  if (Buffer.byteLength(input) > MAX_INPUT) {
+    return Promise.reject(macNativeFailure('INVALID_REQUEST'));
+  }
+  const executable = app.isPackaged
+    ? path.join(process.resourcesPath, 'passdeck-autotype-macos')
+    : path.resolve(__dirname, '../../../build/passdeck-autotype-macos');
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, [], { stdio: ['pipe', 'pipe', 'ignore'] });
+    let output = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      finish(new Error('macOS Auto-Type превысил лимит времени.'));
-    }, SCRIPT_TIMEOUT_MS);
-    timer.unref();
-
-    child.stdin.end(script, 'utf8');
+      reject(macNativeFailure('TIMEOUT'));
+    }, 15_000);
+    const rejectAndStop = () => {
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      reject(macNativeFailure('FAILED'));
+    };
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8');
+      if (output.length > MAX_OUTPUT) rejectAndStop();
+    });
+    child.on('error', rejectAndStop);
+    child.stdin.on('error', rejectAndStop);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const status = output.trim();
+      if (code === 0 && status === 'EVENTS_DISPATCHED') {
+        resolve();
+      } else {
+        reject(macNativeFailure(status));
+      }
+    });
+    child.stdin.end(input, 'utf8');
   });
 }

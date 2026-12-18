@@ -169,14 +169,17 @@ export function App() {
     if (!settings || settings.autoLockMinutes <= 0 || sessions.every((session) => session.locked)) {
       return;
     }
-    let timer = window.setTimeout(() => {
-      void window.passdeck.app.lockAll().then(() => refreshSessions());
-    }, settings.autoLockMinutes * 60_000);
+    const lockAll = () => {
+      setRevealed(null);
+      void window.passdeck.app.lockAll().then(async (result) => {
+        await refreshSessions();
+        if (!result.ok) setError(resultMessage(result));
+      });
+    };
+    let timer = window.setTimeout(lockAll, settings.autoLockMinutes * 60_000);
     const reset = () => {
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        void window.passdeck.app.lockAll().then(() => refreshSessions());
-      }, settings.autoLockMinutes * 60_000);
+      timer = window.setTimeout(lockAll, settings.autoLockMinutes * 60_000);
     };
     window.addEventListener('keydown', reset);
     window.addEventListener('pointerdown', reset);
@@ -187,8 +190,10 @@ export function App() {
     };
   }, [settings, sessions, refreshSessions]);
 
-  const lockedActiveSessionId = active?.locked === true ? active.sessionId : null;
-  const lockedActivePath = active?.locked === true ? active.path : null;
+  useEffect(() => window.passdeck.app.onLocked(() => {
+    setRevealed(null);
+    void refreshSessions();
+  }), [refreshSessions]);
 
   function activateSession(session: DatabaseView): void {
     setActiveId(session.sessionId);
@@ -201,46 +206,6 @@ export function App() {
       session.locked ? null : (session.selectedGroupId ?? session.groups[0]?.id ?? null),
     );
   }
-
-  useEffect(() => {
-    if (!lockedActiveSessionId || !lockedActivePath) {
-      return;
-    }
-
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void window.passdeck.touchId
-        .status(lockedActivePath)
-        .then((statusResult) => {
-          if (cancelled || !statusResult.ok || !statusResult.data?.enabled) {
-            return null;
-          }
-          return window.passdeck.touchId.unlock(lockedActiveSessionId);
-        })
-        .then((result) => {
-          if (!result || cancelled) {
-            return;
-          }
-          if (!result.ok || !result.data) {
-            const message = result.error?.message ?? '';
-            if (message && !/cancel|отмен|Touch ID/i.test(message)) {
-              setError(resultMessage(result));
-            }
-            return;
-          }
-          updateSession(result.data);
-          setUnlockTarget(null);
-          setUnlockPassword('');
-          setToast('База разблокирована через Touch ID');
-        })
-        .catch(() => undefined);
-    }, 350);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [lockedActivePath, lockedActiveSessionId, updateSession]);
 
   const filteredEntries = useMemo(() => {
     if (!active || active.locked) {
@@ -275,15 +240,12 @@ export function App() {
     setUnlockTarget({ path: filePath });
   }
 
-  async function submitUnlock(event: React.FormEvent): Promise<void> {
+  async function submitUnlock(event: React.FormEvent, enrollTouchId: boolean): Promise<void> {
     event.preventDefault();
     if (!unlockTarget) {
       return;
     }
-    if (!unlockPassword) {
-      await unlockWithTouchId();
-      return;
-    }
+    if (!unlockPassword) return;
     const result = unlockTarget.sessionId
       ? await window.passdeck.database.unlock(unlockTarget.sessionId, unlockPassword)
       : await window.passdeck.database.open({
@@ -309,6 +271,14 @@ export function App() {
       setUnlockTarget(null);
     }
     setToast('База открыта');
+    if (enrollTouchId) {
+      const enrolled = await window.passdeck.touchId.storePassword(result.data.sessionId, unlockPassword);
+      if (!enrolled.ok) {
+        setError(resultMessage(enrolled));
+      } else {
+        setToast('База открыта, Touch ID включён');
+      }
+    }
   }
 
   async function unlockWithTouchId(): Promise<void> {
@@ -400,8 +370,10 @@ export function App() {
     if (!active) {
       return;
     }
+    setRevealed(null);
     const result = await window.passdeck.database.lock(active.sessionId);
     if (!result.ok || !result.data) {
+      await refreshSessions();
       setError(resultMessage(result));
       return;
     }
@@ -1292,10 +1264,13 @@ export function App() {
 
       {unlockTarget ? (
         <UnlockDatabaseModal
+          key={unlockTarget.sessionId ?? unlockTarget.path}
+          databasePath={unlockTarget.path ?? sessions.find((session) => session.sessionId === unlockTarget.sessionId)?.path}
           databaseName={unlockTarget.path ? basename(unlockTarget.path) : (active?.name ?? '')}
           password={unlockPassword}
           onPasswordChange={setUnlockPassword}
-          onSubmit={(event) => void submitUnlock(event)}
+          onSubmit={(event, enrollTouchId) => submitUnlock(event, enrollTouchId)}
+          onTouchId={unlockWithTouchId}
           onCancel={() => {
             setUnlockTarget(null);
             setOpenQueue([]);
@@ -1318,7 +1293,7 @@ export function App() {
         />
       ) : null}
 
-      {editor && active ? (
+      {editor && active && !active.locked ? (
         <EntryEditorModal
           editor={editor}
           groups={active.groups}

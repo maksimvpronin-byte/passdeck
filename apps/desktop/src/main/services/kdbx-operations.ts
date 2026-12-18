@@ -1,5 +1,7 @@
+import { timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Consts, Kdbx, KdbxCredentials, ProtectedValue } from 'kdbxweb';
+import { PassDeckError } from './errors';
 import { configureArgon2 } from './argon2';
 
 function bufferToArrayBuffer(buffer: Buffer): ArrayBuffer {
@@ -21,6 +23,20 @@ export class KdbxOperations {
     return Kdbx.load(bufferToArrayBuffer(raw), credentials, { preserveXml: true });
   }
 
+  async verifyPassword(db: Kdbx, password: string): Promise<void> {
+    const candidate = new KdbxCredentials(ProtectedValue.fromString(password));
+    const actual = new Uint8Array(await candidate.getHash());
+    const expected = new Uint8Array(await db.credentials.getHash());
+    try {
+      if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+        throw new PassDeckError('INVALID_PASSWORD', 'Неверный мастер-пароль.');
+      }
+    } finally {
+      actual.fill(0);
+      expected.fill(0);
+    }
+  }
+
   async create(name: string, password: string): Promise<Kdbx> {
     const credentials = new KdbxCredentials(ProtectedValue.fromString(password));
     await credentials.ready;
@@ -34,7 +50,7 @@ export class KdbxOperations {
     return db;
   }
 
-  async save(db: Kdbx): Promise<Buffer> {
+  async save(this: void, db: Kdbx): Promise<Buffer> {
     return Buffer.from(await db.save());
   }
 }

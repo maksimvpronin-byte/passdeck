@@ -1,24 +1,15 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-import { clipboard, globalShortcut, systemPreferences, type BrowserWindow } from 'electron';
+import { globalShortcut, systemPreferences, type BrowserWindow } from 'electron';
 
 import { parseAutoTypeSequence, type AutoTypeAction } from './auto-type-sequence';
 import type { AutoTypeSelection } from '@passdeck/shared';
 import { normalizeAutoTypeSelection } from './auto-type-selection';
 import type { DatabaseService } from './database-service';
 import { PassDeckError } from './errors';
-import {
-  AUTO_TYPE_MAC_NO_TARGET_MARKER,
-  AUTO_TYPE_MAC_SELF_TARGET_MARKER,
-  AUTO_TYPE_MAC_SUCCESS_MARKER,
-  AUTO_TYPE_MAC_TARGET_CHANGED_MARKER,
-  AUTO_TYPE_MAC_TARGET_PID_PREFIX,
-  buildAutoTypeMacOsScript,
-  buildAutoTypeMacOsTargetScript,
-  runAutoTypeMacOsScript,
-} from './auto-type-macos';
-import { AUTO_TYPE_TARGET_CHANGED_MARKER, buildAutoTypeWindowsScript } from './auto-type-windows';
+import { runNativeAutoTypeMacOs } from './auto-type-macos';
+import { AUTO_TYPE_TARGET_CHANGED_MARKER, AUTO_TYPE_WINDOWS_SCRIPT, encodeWindowsAutoTypeInput } from './auto-type-windows';
 
 const execFileAsync = promisify(execFile);
 
@@ -36,8 +27,8 @@ function encodePowerShell(script: string): string {
   return Buffer.from(script, 'utf16le').toString('base64');
 }
 
-async function runPowerShell(script: string): Promise<string> {
-  const { stdout } = await execFileAsync(
+async function runPowerShell(script: string, input?: string): Promise<string> {
+  const child = execFileAsync(
     'powershell.exe',
     [
       '-NoProfile',
@@ -54,6 +45,14 @@ async function runPowerShell(script: string): Promise<string> {
     },
   );
 
+  if (input !== undefined) {
+    child.child.stdin?.on('error', () => {
+      // The child may exit before consuming stdin. The callback reports failure.
+    });
+    child.child.stdin?.end(input, 'ascii');
+  }
+
+  const { stdout } = await child;
   return stdout.trim();
 }
 
@@ -103,104 +102,22 @@ async function sendActionsToWindows(
   target: ForegroundWindowInfo,
   actions: AutoTypeAction[],
 ): Promise<void> {
-  const result = await runPowerShell(buildAutoTypeWindowsScript(target.handle, actions));
+  let result: string;
+  try {
+    result = await runPowerShell(
+      AUTO_TYPE_WINDOWS_SCRIPT,
+      encodeWindowsAutoTypeInput(target.handle, actions),
+    );
+  } catch {
+    // PowerShell diagnostics can contain submitted text. Do not surface them.
+    throw new PassDeckError('AUTO_TYPE_FAILED', 'Не удалось выполнить Auto-Type в Windows.');
+  }
 
   if (result.includes(AUTO_TYPE_TARGET_CHANGED_MARKER)) {
     throw new PassDeckError(
       'AUTO_TYPE_TARGET_CHANGED',
       'Целевое окно изменилось до начала Auto-Type. Повторите сочетание в нужном окне.',
     );
-  }
-}
-
-function isMacOsPermissionError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /not authorized|not allowed|assistive access|accessibility|automation|apple events|-1743|-25211/i.test(
-    message,
-  );
-}
-
-async function readMacOsTargetPid(): Promise<number> {
-  let result: string;
-
-  try {
-    result = await runAutoTypeMacOsScript(buildAutoTypeMacOsTargetScript(process.pid));
-  } catch (error) {
-    if (isMacOsPermissionError(error)) {
-      throw new PassDeckError(
-        'AUTO_TYPE_PERMISSION',
-        'Разрешите PassDeck в «Системные настройки → Конфиденциальность и безопасность → Универсальный доступ». При запросе «Автоматизация» разрешите управление System Events, затем повторите ⌘+⌥+A.',
-      );
-    }
-    throw error;
-  }
-
-  if (result.includes(AUTO_TYPE_MAC_SELF_TARGET_MARKER)) {
-    throw new PassDeckError(
-      'AUTO_TYPE_TARGET',
-      'Перейдите в окно сайта или приложения и нажмите ⌘+⌥+A ещё раз.',
-    );
-  }
-
-  if (result.includes(AUTO_TYPE_MAC_NO_TARGET_MARKER)) {
-    throw new PassDeckError('AUTO_TYPE_TARGET', 'Не удалось определить активное приложение macOS.');
-  }
-
-  if (!result.startsWith(AUTO_TYPE_MAC_TARGET_PID_PREFIX)) {
-    throw new PassDeckError('AUTO_TYPE_TARGET', 'Не удалось определить активное приложение macOS.');
-  }
-
-  const targetPid = Number(result.slice(AUTO_TYPE_MAC_TARGET_PID_PREFIX.length));
-  if (!Number.isInteger(targetPid) || targetPid <= 0) {
-    throw new PassDeckError('AUTO_TYPE_TARGET', 'Не удалось определить активное приложение macOS.');
-  }
-
-  return targetPid;
-}
-
-async function runMacOsAction(targetPid: number, action: AutoTypeAction): Promise<void> {
-  let result: string;
-
-  try {
-    result = await runAutoTypeMacOsScript(buildAutoTypeMacOsScript(targetPid, [action]));
-  } catch (error) {
-    if (isMacOsPermissionError(error)) {
-      throw new PassDeckError(
-        'AUTO_TYPE_PERMISSION',
-        'Разрешите PassDeck в «Системные настройки → Конфиденциальность и безопасность → Универсальный доступ». При запросе «Автоматизация» разрешите управление System Events, затем повторите ⌘+⌥+A.',
-      );
-    }
-    throw error;
-  }
-
-  if (result.includes(AUTO_TYPE_MAC_TARGET_CHANGED_MARKER)) {
-    throw new PassDeckError(
-      'AUTO_TYPE_TARGET_CHANGED',
-      'Целевое окно изменилось до или во время Auto-Type. Повторите ⌘+⌥+A в нужном окне.',
-    );
-  }
-
-  if (!result.includes(AUTO_TYPE_MAC_SUCCESS_MARKER)) {
-    throw new PassDeckError(
-      'AUTO_TYPE_FAILED',
-      'macOS Auto-Type завершился без подтверждения успешного ввода.',
-    );
-  }
-}
-
-async function sendActionsToMacOs(actions: AutoTypeAction[]): Promise<void> {
-  const targetPid = await readMacOsTargetPid();
-  const previousClipboardText = await clipboard.readText();
-
-  try {
-    for (const action of actions) {
-      if (action.kind === 'text') {
-        await clipboard.writeText(action.value);
-      }
-      await runMacOsAction(targetPid, action);
-    }
-  } finally {
-    await clipboard.writeText(previousClipboardText);
   }
 }
 
@@ -212,6 +129,7 @@ export class AutoTypeService {
   constructor(
     private readonly databases: DatabaseService,
     private readonly getMainWindow: () => BrowserWindow | null,
+    private readonly allowMacAutoType: () => boolean,
   ) {}
 
   registerShortcut(): boolean {
@@ -242,6 +160,12 @@ export class AutoTypeService {
     this.running = true;
 
     try {
+      if (process.platform === 'darwin' && !this.allowMacAutoType()) {
+        throw new PassDeckError(
+          'AUTO_TYPE_DISABLED',
+          'Auto-Type на macOS выключен. Его можно включить в настройках.',
+        );
+      }
       if (!this.selectedSessionId || !this.selectedEntryId) {
         throw new PassDeckError(
           'AUTO_TYPE_SELECTION',
@@ -263,7 +187,7 @@ export class AutoTypeService {
           );
         }
 
-        await sendActionsToMacOs(actions);
+        await runNativeAutoTypeMacOs(actions);
         return;
       }
 

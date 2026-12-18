@@ -26,7 +26,7 @@
 
 - `contextIsolation`, sandbox, запрет Node.js в renderer;
 - CSP и запрет навигации;
-- белый список IPC;
+- белый список IPC; запросы принимаются только от главного фрейма текущего окна PassDeck с ожидаемым URL;
 - KDBX и криптография в main;
 - Argon2id через WebAssembly;
 - `npm audit` в build scripts;
@@ -52,7 +52,8 @@
 - JavaScript не гарантирует немедленное zeroization памяти;
 - тяжёлые KDF-операции пока выполняются в main event loop;
 - Windows Auto-Type использует OS-ввод и требует дополнительного runtime-тестирования;
-- Touch ID доступен только на macOS и должен всегда иметь fallback на мастер-пароль;
+- Touch ID на macOS включается явно для отдельной базы после проверки мастер-пароля; запрос отпечатка не запускается автоматически;
+- Touch ID и safeStorage — отдельные проверки: сохранённый пароль зашифрован в safeStorage, но не хранится как Keychain-запись с политикой biometryCurrentSet;
 - нет независимого security audit;
 - compatibility suite с KeePassXC должен быть расширен.
 - UX восстановления recovery-копий ещё не выведен в renderer;

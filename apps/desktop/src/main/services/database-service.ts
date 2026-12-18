@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFile,
   mkdir,
@@ -84,9 +84,21 @@ export class DatabaseService {
   private readonly locks = new LockFileService();
   private readonly kdbx = new KdbxOperations();
   private readonly recovery: RecoveryService;
+  private queued: Promise<void> = Promise.resolve();
+  private closing: Promise<void> | undefined;
+
+  // Serializes all in-process KDBX mutations, saves, snapshots and lifecycle changes.
+  private enqueue<T>(work: () => T | Promise<T>, internal = false): Promise<T> {
+    if (this.closing && !internal) {
+      return Promise.reject(new PassDeckError('APP_CLOSING', 'PassDeck завершает работу.'));
+    }
+    const next = this.queued.then(work);
+    this.queued = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   constructor(private readonly settings: SettingsStore) {
-    this.recovery = new RecoveryService(settings.recoveryDir);
+    this.recovery = new RecoveryService(settings.recoveryDir, undefined, (task) => this.enqueue(task, true));
   }
 
   listViews(): DatabaseView[] {
@@ -122,12 +134,16 @@ export class DatabaseService {
     return this.toView(this.sessions.get(sessionId));
   }
 
-  async openDatabase(request: OpenDatabaseRequest): Promise<DatabaseView> {
+  openDatabase(request: OpenDatabaseRequest): Promise<DatabaseView> {
+    return this.enqueue(() => this.openDatabaseNow(request));
+  }
+
+  private async openDatabaseNow(request: OpenDatabaseRequest): Promise<DatabaseView> {
     const absolutePath = path.resolve(request.path);
     const existing = this.sessions.findByPath(absolutePath);
     if (existing) {
       if (existing.locked) {
-        await this.unlockDatabase(existing.id, request.password);
+        await this.unlockDatabaseNow(existing.id, request.password);
       }
       return this.toView(existing);
     }
@@ -135,8 +151,9 @@ export class DatabaseService {
     await this.ensureDatabaseFileExists(absolutePath);
     const lockState = await this.locks.acquire(absolutePath, request.forceReadWrite === true);
     try {
-      const db = await this.kdbx.load(absolutePath, request.password);
       const fingerprint = await this.getFingerprint(absolutePath);
+      const db = await this.kdbx.load(absolutePath, request.password);
+      await this.assertFingerprint(absolutePath, fingerprint);
       const session: DatabaseSession = {
         id: randomUUID(),
         path: absolutePath,
@@ -160,7 +177,11 @@ export class DatabaseService {
     }
   }
 
-  async createDatabase(request: CreateDatabaseRequest): Promise<DatabaseView> {
+  createDatabase(request: CreateDatabaseRequest): Promise<DatabaseView> {
+    return this.enqueue(() => this.createDatabaseNow(request));
+  }
+
+  private async createDatabaseNow(request: CreateDatabaseRequest): Promise<DatabaseView> {
     const absolutePath = path.resolve(request.path);
     if (request.password.length < 8) {
       throw new PassDeckError(
@@ -185,7 +206,10 @@ export class DatabaseService {
     await mkdir(path.dirname(absolutePath), { recursive: true });
     const db = await this.kdbx.create(request.name || 'PassDeck', request.password);
 
-    const lockState = await this.locks.acquire(absolutePath, true);
+    const lockState = await this.locks.acquire(absolutePath, false);
+    if (!lockState.ownsLock) {
+      throw new PassDeckError('FILE_LOCKED', 'Другая копия приложения уже создаёт эту базу.');
+    }
     const session: DatabaseSession = {
       id: randomUUID(),
       path: absolutePath,
@@ -200,7 +224,7 @@ export class DatabaseService {
     this.sessions.add(session);
 
     try {
-      await this.saveDatabase(session.id, true);
+      await this.saveDatabaseNow(session.id, true);
       await this.settings.rememberDatabase(absolutePath);
       await this.persistOpenTabs();
       return this.toView(session);
@@ -211,7 +235,11 @@ export class DatabaseService {
     }
   }
 
-  async saveDatabase(sessionId: string, isInitial = false): Promise<DatabaseView> {
+  saveDatabase(sessionId: string): Promise<DatabaseView> {
+    return this.enqueue(() => this.saveDatabaseNow(sessionId));
+  }
+
+  private async saveDatabaseNow(sessionId: string, isInitial = false): Promise<DatabaseView> {
     const session = this.sessions.getUnlocked(sessionId);
     if (session.readOnly) {
       throw new PassDeckError('READ_ONLY', 'База открыта только для чтения.');
@@ -220,54 +248,65 @@ export class DatabaseService {
       throw new PassDeckError('LOCKED', 'База заблокирована.');
     }
 
-    if (!isInitial && session.fingerprint) {
-      const current = await this.getFingerprint(session.path);
-      if (
-        current.mtimeMs !== session.fingerprint.mtimeMs ||
-        current.size !== session.fingerprint.size
-      ) {
-        throw new PassDeckError(
-          'EXTERNAL_CHANGE',
-          'Файл базы был изменён другим приложением. Сохранение отменено.',
-        );
-      }
+    if (!session.dirty && !isInitial) {
+      return this.toView(session);
     }
-
+    await this.assertFingerprint(session.path, session.fingerprint);
     await mkdir(path.dirname(session.path), { recursive: true });
-    const exists = await this.fileExists(session.path);
-    if (exists) {
-      await this.createBackup(session.path);
-    }
-
     const data = await this.kdbx.save(session.db);
     const tempPath = path.join(
       path.dirname(session.path),
-      `.${path.basename(session.path)}.${process.pid}.${Date.now()}.tmp`,
+      `.${path.basename(session.path)}.${randomUUID()}.tmp`,
     );
-    const handle = await open(tempPath, 'w', 0o600);
+    const handle = await open(tempPath, 'wx', 0o600);
     try {
-      await handle.writeFile(data);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+      try {
+        await handle.writeFile(data);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
 
-    await rename(tempPath, session.path);
-    session.fingerprint = await this.getFingerprint(session.path);
-    session.dirty = false;
-    await this.recovery.clear(session.path);
+      await this.assertFingerprint(session.path, session.fingerprint);
+      if (!isInitial) {
+        await this.createBackup(session.path);
+      }
+      // Compare against the inode we wrote, not a different file installed after our rename.
+      const committed = await this.getFingerprint(tempPath);
+      // Check again immediately before replacing the file, after encryption and backup.
+      await this.assertFingerprint(session.path, session.fingerprint);
+      await rename(tempPath, session.path);
+      const current = await this.getFingerprint(session.path);
+      if (current.identity !== committed.identity || current.mtimeNs !== committed.mtimeNs ||
+          current.size !== committed.size) {
+        throw this.externalChange();
+      }
+      session.fingerprint = current;
+      session.dirty = false;
+      await this.recovery.clear(session.path).catch(() => undefined);
+    } finally {
+      await unlink(tempPath).catch(() => undefined);
+    }
     return this.toView(session);
   }
 
-  async saveAllDirty(): Promise<void> {
+  saveAllDirty(): Promise<void> {
+    return this.enqueue(() => this.saveAllDirtyNow());
+  }
+
+  private async saveAllDirtyNow(): Promise<void> {
     for (const session of this.sessions.list()) {
-      if (session.dirty && !session.locked && !session.readOnly) {
-        await this.saveDatabase(session.id);
-      }
+      if (!session.dirty || session.readOnly) continue;
+      if (session.locked) throw this.unsavedLocked();
+      await this.saveDatabaseNow(session.id);
     }
   }
 
-  saveEntry(request: SaveEntryRequest): DatabaseView {
+  saveEntry(request: SaveEntryRequest): Promise<DatabaseView> {
+    return this.enqueue(() => this.saveEntryNow(request));
+  }
+
+  private saveEntryNow(request: SaveEntryRequest): DatabaseView {
     const session = this.sessions.getWritable(request.sessionId);
     const db = session.db;
     const group = this.findGroup(db, request.groupId);
@@ -342,7 +381,11 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  deleteEntry(sessionId: string, entryId: string): DatabaseView {
+  deleteEntry(sessionId: string, entryId: string): Promise<DatabaseView> {
+    return this.enqueue(() => this.deleteEntryNow(sessionId, entryId));
+  }
+
+  private deleteEntryNow(sessionId: string, entryId: string): DatabaseView {
     const session = this.sessions.getWritable(sessionId);
     const entry = this.findEntry(session.db, entryId);
     if (!entry) {
@@ -353,7 +396,11 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  moveEntry(request: MoveEntryRequest): DatabaseView {
+  moveEntry(request: MoveEntryRequest): Promise<DatabaseView> {
+    return this.enqueue(() => this.moveEntryNow(request));
+  }
+
+  private moveEntryNow(request: MoveEntryRequest): DatabaseView {
     const session = this.sessions.getWritable(request.sessionId);
     const entry = this.findEntry(session.db, request.entryId);
     if (!entry) {
@@ -378,7 +425,11 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  moveGroup(request: MoveGroupRequest): DatabaseView {
+  moveGroup(request: MoveGroupRequest): Promise<DatabaseView> {
+    return this.enqueue(() => this.moveGroupNow(request));
+  }
+
+  private moveGroupNow(request: MoveGroupRequest): DatabaseView {
     const session = this.sessions.getWritable(request.sessionId);
     const group = this.findGroup(session.db, request.groupId);
 
@@ -421,7 +472,11 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  deleteGroup(sessionId: string, groupId: string): DatabaseView {
+  deleteGroup(sessionId: string, groupId: string): Promise<DatabaseView> {
+    return this.enqueue(() => this.deleteGroupNow(sessionId, groupId));
+  }
+
+  private deleteGroupNow(sessionId: string, groupId: string): DatabaseView {
     const session = this.sessions.getWritable(sessionId);
     const group = this.findGroup(session.db, groupId);
 
@@ -439,7 +494,11 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  createGroup(request: CreateGroupRequest): DatabaseView {
+  createGroup(request: CreateGroupRequest): Promise<DatabaseView> {
+    return this.enqueue(() => this.createGroupNow(request));
+  }
+
+  private createGroupNow(request: CreateGroupRequest): DatabaseView {
     const session = this.sessions.getWritable(request.sessionId);
     const parent = request.parentId
       ? this.findGroup(session.db, request.parentId)
@@ -452,10 +511,27 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  async lockDatabase(sessionId: string): Promise<DatabaseView> {
+  lockDatabase(sessionId: string): Promise<DatabaseView> {
+    return this.enqueue(() => this.lockDatabaseNow(sessionId));
+  }
+
+  private async lockDatabaseNow(sessionId: string): Promise<DatabaseView> {
     const session = this.sessions.get(sessionId);
-    if (session.dirty && !session.readOnly && session.db) {
-      await this.saveDatabase(sessionId);
+    if (session.locked) {
+      return this.toView(session);
+    }
+    try {
+      if (session.dirty && !session.readOnly && session.db) {
+        await this.saveDatabaseNow(sessionId);
+      }
+    } catch (error) {
+      // Preserve unsaved changes but do not expose them through any unlocked session API.
+      session.locked = true;
+      throw new PassDeckError(
+        'LOCKED_WITH_UNSAVED_CHANGES',
+        'База заблокирована. Сохранить изменения не удалось, они пока в памяти. Разблокируйте базу, чтобы продолжить.',
+        error instanceof Error ? error.message : undefined,
+      );
     }
     session.db = undefined;
     session.locked = true;
@@ -463,28 +539,67 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  async unlockDatabase(sessionId: string, password: string): Promise<DatabaseView> {
+  lockAll(): Promise<void> {
+    return this.enqueue(async () => {
+      let firstError: Error | undefined;
+      for (const session of this.sessions.list()) {
+        try {
+          await this.lockDatabaseNow(session.id);
+        } catch (error) {
+          firstError ??= error instanceof Error ? error : new Error('Не удалось заблокировать базу.');
+        }
+      }
+      if (firstError !== undefined) {
+        throw firstError;
+      }
+    });
+  }
+
+  unlockDatabase(sessionId: string, password: string): Promise<DatabaseView> {
+    return this.enqueue(() => this.unlockDatabaseNow(sessionId, password));
+  }
+
+  private async unlockDatabaseNow(sessionId: string, password: string): Promise<DatabaseView> {
     const session = this.sessions.get(sessionId);
     if (!session.locked) {
       return this.toView(session);
     }
-    if (!session.ownsLock) {
+    if (session.db) {
+      // A failed save can leave a locked, dirty copy in memory. Never reload it over
+      // unsaved changes or accept the password of an externally replaced on-disk file.
+      await this.kdbx.verifyPassword(session.db, password);
+      session.locked = false;
+      return this.toView(session);
+    }
+    const alreadyOwnsLock = session.ownsLock;
+    if (!alreadyOwnsLock) {
       const lockState = await this.locks.acquire(session.path, false);
       session.readOnly = lockState.readOnly;
       session.ownsLock = lockState.ownsLock;
     }
     try {
-      session.db = await this.kdbx.load(session.path, password);
+      const fingerprint = await this.getFingerprint(session.path);
+      const db = await this.kdbx.load(session.path, password);
+      await this.assertFingerprint(session.path, fingerprint);
+      session.db = db;
+      session.fingerprint = fingerprint;
+      session.name = db.meta.name || session.name;
+      session.locked = false;
+      return this.toView(session);
     } catch (error) {
-      if (session.ownsLock) {
+      if (!alreadyOwnsLock) {
         await this.locks.release(session);
       }
       throw error;
     }
-    session.name = session.db.meta.name || session.name;
-    session.locked = false;
-    session.fingerprint = await this.getFingerprint(session.path);
-    return this.toView(session);
+  }
+
+  verifyMasterPassword(sessionId: string, password: string): Promise<string> {
+    return this.enqueue(async () => {
+      const session = this.sessions.getUnlocked(sessionId);
+      await this.kdbx.verifyPassword(session.db, password);
+      return session.path;
+    });
   }
 
   revealPassword(sessionId: string, entryId: string): string {
@@ -513,7 +628,15 @@ export class DatabaseService {
     return value instanceof ProtectedValue ? value.getText() : value;
   }
 
-  async addAttachments(
+  addAttachments(
+    sessionId: string,
+    entryId: string,
+    filePaths: string[],
+  ): Promise<DatabaseView> {
+    return this.enqueue(() => this.addAttachmentsNow(sessionId, entryId, filePaths));
+  }
+
+  private async addAttachmentsNow(
     sessionId: string,
     entryId: string,
     filePaths: string[],
@@ -605,7 +728,11 @@ export class DatabaseService {
     await writeFile(destinationPath, new Uint8Array(data));
   }
 
-  deleteAttachment(sessionId: string, entryId: string, name: string): DatabaseView {
+  deleteAttachment(sessionId: string, entryId: string, name: string): Promise<DatabaseView> {
+    return this.enqueue(() => this.deleteAttachmentNow(sessionId, entryId, name));
+  }
+
+  private deleteAttachmentNow(sessionId: string, entryId: string, name: string): DatabaseView {
     const session = this.sessions.getWritable(sessionId);
     const entry = this.findEntry(session.db, entryId);
     if (!entry) {
@@ -636,10 +763,15 @@ export class DatabaseService {
     };
   }
 
-  async closeDatabase(sessionId: string): Promise<void> {
+  closeDatabase(sessionId: string): Promise<void> {
+    return this.enqueue(() => this.closeDatabaseNow(sessionId));
+  }
+
+  private async closeDatabaseNow(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId);
+    if (session.dirty && session.locked) throw this.unsavedLocked();
     if (session.dirty && !session.readOnly && session.db) {
-      await this.saveDatabase(session.id);
+      await this.saveDatabaseNow(session.id);
     }
     this.sessions.delete(session.id);
     await this.locks.release(session);
@@ -647,7 +779,11 @@ export class DatabaseService {
     await this.persistOpenTabs();
   }
 
-  async forceReadWrite(sessionId: string): Promise<DatabaseView> {
+  forceReadWrite(sessionId: string): Promise<DatabaseView> {
+    return this.enqueue(() => this.forceReadWriteNow(sessionId));
+  }
+
+  private async forceReadWriteNow(sessionId: string): Promise<DatabaseView> {
     const session = this.sessions.getUnlocked(sessionId);
     if (!session.readOnly) {
       return this.toView(session);
@@ -659,8 +795,18 @@ export class DatabaseService {
     return this.toView(session);
   }
 
-  async shutdown(): Promise<void> {
-    await this.saveAllDirty();
+  shutdown(): Promise<void> {
+    if (this.closing) return this.closing;
+    const closing = this.enqueue(() => this.shutdownNow());
+    this.closing = closing;
+    void closing.catch(() => {
+      this.closing = undefined;
+    });
+    return closing;
+  }
+
+  private async shutdownNow(): Promise<void> {
+    await this.saveAllDirtyNow();
     await this.persistOpenTabs();
     this.recovery.shutdown();
     for (const session of this.sessions.list()) {
@@ -668,8 +814,12 @@ export class DatabaseService {
     }
   }
 
-  async closeAll(): Promise<void> {
-    await this.saveAllDirty();
+  closeAll(): Promise<void> {
+    return this.enqueue(() => this.closeAllNow());
+  }
+
+  private async closeAllNow(): Promise<void> {
+    await this.saveAllDirtyNow();
     this.recovery.shutdown();
     for (const session of this.sessions.list()) {
       await this.locks.release(session);
@@ -731,7 +881,7 @@ export class DatabaseService {
         name: session.name,
         locked: true,
         readOnly: session.readOnly,
-        dirty: false,
+        dirty: session.dirty,
         groups: [],
         entries: [],
         selectedGroupId: null,
@@ -864,22 +1014,20 @@ export class DatabaseService {
   }
 
   private async createBackup(filePath: string): Promise<void> {
-    await mkdir(this.settings.backupDir, { recursive: true });
-    const base = path.basename(filePath, path.extname(filePath));
+    const key = createHash('sha256').update(filePath).digest('hex');
+    const directory = path.join(this.settings.backupDir, key);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const destination = path.join(this.settings.backupDir, `${base}-${stamp}.kdbx`);
+    const destination = path.join(directory, `${stamp}-${randomUUID()}.kdbx`);
     await copyFile(filePath, destination);
-
-    const files = (await readdir(this.settings.backupDir, { withFileTypes: true }))
-      .filter(
-        (entry) =>
-          entry.isFile() && entry.name.startsWith(`${base}-`) && entry.name.endsWith('.kdbx'),
-      )
+    const files = (await readdir(directory, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.kdbx') &&
+        entry.name !== path.basename(destination))
       .map((entry) => entry.name)
       .sort()
       .reverse();
-    for (const stale of files.slice(2)) {
-      await unlink(path.join(this.settings.backupDir, stale));
+    for (const stale of files.slice(1)) {
+      await unlink(path.join(directory, stale));
     }
   }
 
@@ -910,8 +1058,43 @@ export class DatabaseService {
   }
 
   private async getFingerprint(filePath: string): Promise<FileFingerprint> {
-    const info = await stat(filePath);
-    return { mtimeMs: info.mtimeMs, size: info.size };
+    const info = await stat(filePath, { bigint: true });
+    return {
+      identity: `${info.dev}:${info.ino}`,
+      mtimeNs: info.mtimeNs.toString(),
+      ctimeNs: info.ctimeNs.toString(),
+      mtimeMs: Number(info.mtimeMs),
+      size: Number(info.size),
+    };
+  }
+
+  private async assertFingerprint(filePath: string, expected: FileFingerprint | undefined): Promise<void> {
+    let current: FileFingerprint | undefined;
+    try {
+      current = await this.getFingerprint(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (!expected && !current) return;
+    if (!expected || !current || current.identity !== expected.identity ||
+        current.mtimeNs !== expected.mtimeNs || current.ctimeNs !== expected.ctimeNs ||
+        current.size !== expected.size) {
+      throw this.externalChange();
+    }
+  }
+
+  private externalChange(): PassDeckError {
+    return new PassDeckError(
+      'EXTERNAL_CHANGE',
+      'Файл базы был изменён другим приложением. Сохранение отменено.',
+    );
+  }
+
+  private unsavedLocked(): PassDeckError {
+    return new PassDeckError(
+      'LOCKED_WITH_UNSAVED_CHANGES',
+      'В заблокированной базе остались несохранённые изменения. Сначала разблокируйте её.',
+    );
   }
 
   private markDirty(session: DatabaseSession & { db: Kdbx }): void {

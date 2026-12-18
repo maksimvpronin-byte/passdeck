@@ -1,6 +1,6 @@
 {
   "name": "passdeck",
-  "version": "0.2.15",
+  "version": "0.2.16",
   "private": true,
   "description": "Local-first portable KDBX password manager",
   "license": "MIT",
@@ -35,12 +35,21 @@
     "globals": "16.3.0",
     "prettier": "3.8.4",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.62.0"
+    "typescript-eslint": "8.76.0"
   },
   "overrides": {
     "kdbxweb": {
       "@xmldom/xmldom": "0.8.15",
       "fflate": "0.7.5"
+    },
+    "cross-spawn": "7.1.1",
+    "tar": "8.1.9",
+    "app-builder-lib": {
+      "semver": "7.8.6",
+      "minimatch": "11.0.18"
+    },
+    "@electron/universal": {
+      "minimatch": "11.0.18"
     }
   }
 }

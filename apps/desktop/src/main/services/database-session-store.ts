@@ -2,6 +2,9 @@ import type { Kdbx } from 'kdbxweb';
 import { PassDeckError } from './errors';
 
 export interface FileFingerprint {
+  identity: string;
+  mtimeNs: string;
+  ctimeNs: string;
   mtimeMs: number;
   size: number;
 }

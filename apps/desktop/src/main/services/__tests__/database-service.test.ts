@@ -1,12 +1,19 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseService } from '../database-service';
+import { KdbxOperations } from '../kdbx-operations';
 import type { PassDeckError } from '../errors';
 import type { SettingsStore } from '../settings-store';
 
 const temporaryDirectories: string[] = [];
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((ready) => { resolve = ready; });
+  return { promise, resolve };
+}
 
 async function createHarness() {
   const root = await mkdtemp(path.join(tmpdir(), 'passdeck-test-'));
@@ -31,6 +38,7 @@ async function createHarness() {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -74,7 +82,7 @@ describe('DatabaseService', () => {
 
     const groupId = created.groups[0]?.id;
     expect(groupId).toBeTruthy();
-    const changed = service.saveEntry({
+    const changed = await service.saveEntry({
       sessionId: created.sessionId,
       groupId: groupId!,
       title: 'Example account',
@@ -126,7 +134,7 @@ describe('DatabaseService', () => {
     const secondService = new DatabaseService(settings);
     const readOnly = await secondService.openDatabase({ path: filePath, password });
     expect(readOnly.readOnly).toBe(true);
-    expect(() =>
+    await expect(
       secondService.saveEntry({
         sessionId: readOnly.sessionId,
         groupId: readOnly.groups[0]!.id,
@@ -139,11 +147,11 @@ describe('DatabaseService', () => {
         favorite: false,
         expires: false,
       }),
-    ).toThrow('только для чтения');
+    ).rejects.toThrow('только для чтения');
 
     const writable = await secondService.forceReadWrite(readOnly.sessionId);
     expect(writable.readOnly).toBe(false);
-    const changed = secondService.saveEntry({
+    const changed = await secondService.saveEntry({
       sessionId: writable.sessionId,
       groupId: writable.groups[0]!.id,
       title: 'Writable again',
@@ -172,7 +180,7 @@ describe('DatabaseService', () => {
     });
     const groupId = created.groups[0]!.id;
 
-    const changed = service.saveEntry({
+    const changed = await service.saveEntry({
       sessionId: created.sessionId,
       groupId,
       title: 'Service account',
@@ -207,7 +215,7 @@ describe('DatabaseService', () => {
       'token-secret-123',
     );
 
-    const edited = service.saveEntry({
+    const edited = await service.saveEntry({
       sessionId: created.sessionId,
       entryId: entry.id,
       groupId,
@@ -264,7 +272,7 @@ describe('DatabaseService', () => {
       name: 'Attachments',
     });
     const groupId = created.groups[0]!.id;
-    const changed = service.saveEntry({
+    const changed = await service.saveEntry({
       sessionId: created.sessionId,
       groupId,
       title: 'Entry with files',
@@ -308,7 +316,7 @@ describe('DatabaseService', () => {
       { name: 'sample.bin', size: 5 },
     ]);
     const reopenedEntryId = reopened.entries[0]!.id;
-    second.service.deleteAttachment(reopened.sessionId, reopenedEntryId, 'notes.txt');
+    await second.service.deleteAttachment(reopened.sessionId, reopenedEntryId, 'notes.txt');
     await second.service.saveDatabase(reopened.sessionId);
     await second.service.closeDatabase(reopened.sessionId);
 
@@ -325,20 +333,20 @@ describe('DatabaseService', () => {
     const created = await service.createDatabase({ path: filePath, password, name: 'Moves' });
     const rootGroupId = created.groups[0]!.id;
 
-    const withWork = service.createGroup({
+    const withWork = await service.createGroup({
       sessionId: created.sessionId,
       parentId: rootGroupId,
       name: 'Work',
     });
     const workGroupId = withWork.groups.find((group) => group.name === 'Work')!.id;
-    const withArchive = service.createGroup({
+    const withArchive = await service.createGroup({
       sessionId: created.sessionId,
       parentId: rootGroupId,
       name: 'Archive',
     });
     const archiveGroupId = withArchive.groups.find((group) => group.name === 'Archive')!.id;
 
-    const withEntry = service.saveEntry({
+    const withEntry = await service.saveEntry({
       sessionId: created.sessionId,
       groupId: workGroupId,
       title: 'Movable entry',
@@ -352,7 +360,7 @@ describe('DatabaseService', () => {
     });
     const entryId = withEntry.entries[0]!.id;
 
-    const movedEntry = service.moveEntry({
+    const movedEntry = await service.moveEntry({
       sessionId: created.sessionId,
       entryId,
       targetGroupId: archiveGroupId,
@@ -365,7 +373,7 @@ describe('DatabaseService', () => {
     const second = await createHarness();
     const reopened = await second.service.openDatabase({ path: filePath, password });
     expect(reopened.entries.find((entry) => entry.id === entryId)!.groupId).toBe(archiveGroupId);
-    second.service.deleteEntry(reopened.sessionId, entryId);
+    await second.service.deleteEntry(reopened.sessionId, entryId);
     await second.service.saveDatabase(reopened.sessionId);
     await second.service.closeDatabase(reopened.sessionId);
 
@@ -383,7 +391,7 @@ describe('DatabaseService', () => {
     const created = await service.createDatabase({ path: filePath, password, name: 'Entry order' });
     const groupId = created.groups[0]!.id;
 
-    const first = service.saveEntry({
+    const first = (await service.saveEntry({
       sessionId: created.sessionId,
       groupId,
       title: 'First',
@@ -394,8 +402,8 @@ describe('DatabaseService', () => {
       tags: [],
       favorite: false,
       expires: false,
-    }).entries.find((entry) => entry.title === 'First')!;
-    const second = service.saveEntry({
+    })).entries.find((entry) => entry.title === 'First')!;
+    const second = (await service.saveEntry({
       sessionId: created.sessionId,
       groupId,
       title: 'Second',
@@ -406,8 +414,8 @@ describe('DatabaseService', () => {
       tags: [],
       favorite: false,
       expires: false,
-    }).entries.find((entry) => entry.title === 'Second')!;
-    const third = service.saveEntry({
+    })).entries.find((entry) => entry.title === 'Second')!;
+    const third = (await service.saveEntry({
       sessionId: created.sessionId,
       groupId,
       title: 'Third',
@@ -418,9 +426,9 @@ describe('DatabaseService', () => {
       tags: [],
       favorite: false,
       expires: false,
-    }).entries.find((entry) => entry.title === 'Third')!;
+    })).entries.find((entry) => entry.title === 'Third')!;
 
-    const reordered = service.moveEntry({
+    const reordered = await service.moveEntry({
       sessionId: created.sessionId,
       entryId: third.id,
       targetGroupId: groupId,
@@ -428,7 +436,7 @@ describe('DatabaseService', () => {
     });
     expect(reordered.entries.map((entry) => entry.title)).toEqual(['Third', 'First', 'Second']);
 
-    service.moveEntry({
+    await service.moveEntry({
       sessionId: created.sessionId,
       entryId: first.id,
       targetGroupId: groupId,
@@ -440,14 +448,14 @@ describe('DatabaseService', () => {
       'First',
     ]);
 
-    expect(() =>
+    await expect(
       service.moveEntry({
         sessionId: created.sessionId,
         entryId: second.id,
         targetGroupId: groupId,
         beforeEntryId: 'missing-entry',
       }),
-    ).toThrow('Целевая позиция');
+    ).rejects.toThrow('Целевая позиция');
 
     await service.saveDatabase(created.sessionId);
     await service.closeDatabase(created.sessionId);
@@ -469,28 +477,28 @@ describe('DatabaseService', () => {
     });
     const rootGroupId = created.groups[0]!.id;
 
-    const withWork = service.createGroup({
+    const withWork = await service.createGroup({
       sessionId: created.sessionId,
       parentId: rootGroupId,
       name: 'Work',
     });
     const workGroupId = withWork.groups.find((group) => group.name === 'Work')!.id;
 
-    const withChild = service.createGroup({
+    const withChild = await service.createGroup({
       sessionId: created.sessionId,
       parentId: workGroupId,
       name: 'Child',
     });
     const childGroupId = withChild.groups.find((group) => group.name === 'Child')!.id;
 
-    const withArchive = service.createGroup({
+    const withArchive = await service.createGroup({
       sessionId: created.sessionId,
       parentId: rootGroupId,
       name: 'Archive',
     });
     const archiveGroupId = withArchive.groups.find((group) => group.name === 'Archive')!.id;
 
-    const moved = service.moveGroup({
+    const moved = await service.moveGroup({
       sessionId: created.sessionId,
       groupId: workGroupId,
       targetGroupId: archiveGroupId,
@@ -503,21 +511,21 @@ describe('DatabaseService', () => {
       workGroupId,
     );
 
-    expect(() =>
+    await expect(
       service.moveGroup({
         sessionId: created.sessionId,
         groupId: archiveGroupId,
         targetGroupId: childGroupId,
       }),
-    ).toThrow('собственную вложенную группу');
+    ).rejects.toThrow('собственную вложенную группу');
 
-    expect(() =>
+    await expect(
       service.moveGroup({
         sessionId: created.sessionId,
         groupId: rootGroupId,
         targetGroupId: archiveGroupId,
       }),
-    ).toThrow('Корневую группу');
+    ).rejects.toThrow('Корневую группу');
 
     await service.saveDatabase(created.sessionId);
     await service.closeDatabase(created.sessionId);
@@ -544,19 +552,19 @@ describe('DatabaseService', () => {
       name: 'Group delete',
     });
     const rootGroupId = created.groups[0]!.id;
-    const withWork = service.createGroup({
+    const withWork = await service.createGroup({
       sessionId: created.sessionId,
       parentId: rootGroupId,
       name: 'Work',
     });
     const workGroupId = withWork.groups.find((group) => group.name === 'Work')!.id;
-    const withChild = service.createGroup({
+    const withChild = await service.createGroup({
       sessionId: created.sessionId,
       parentId: workGroupId,
       name: 'Child',
     });
     const childGroupId = withChild.groups.find((group) => group.name === 'Child')!.id;
-    service.saveEntry({
+    await service.saveEntry({
       sessionId: created.sessionId,
       groupId: childGroupId,
       title: 'Nested entry',
@@ -569,8 +577,8 @@ describe('DatabaseService', () => {
       expires: false,
     });
 
-    expect(() => service.deleteGroup(created.sessionId, rootGroupId)).toThrow('Корневую группу');
-    const deleted = service.deleteGroup(created.sessionId, workGroupId);
+    await expect(service.deleteGroup(created.sessionId, rootGroupId)).rejects.toThrow('Корневую группу');
+    const deleted = await service.deleteGroup(created.sessionId, workGroupId);
     expect(deleted.groups.some((group) => group.id === workGroupId)).toBe(false);
     expect(deleted.groups.some((group) => group.id === childGroupId)).toBe(false);
     expect(deleted.entries).toHaveLength(0);
@@ -595,7 +603,7 @@ describe('DatabaseService', () => {
       name: 'Validation',
     });
     const groupId = created.groups[0]!.id;
-    const initial = service.saveEntry({
+    const initial = await service.saveEntry({
       sessionId: created.sessionId,
       groupId,
       title: 'Original title',
@@ -609,7 +617,7 @@ describe('DatabaseService', () => {
     });
     const entryId = initial.entries[0]!.id;
 
-    expect(() =>
+    await expect(
       service.saveEntry({
         sessionId: created.sessionId,
         entryId,
@@ -623,10 +631,10 @@ describe('DatabaseService', () => {
         expires: false,
         customFields: [{ key: 'password', value: 'bad', protected: false }],
       }),
-    ).toThrow('зарезервировано');
+    ).rejects.toThrow('зарезервировано');
     expect(service.getView(created.sessionId).entries[0]!.title).toBe('Original title');
 
-    expect(() =>
+    await expect(
       service.saveEntry({
         sessionId: created.sessionId,
         entryId,
@@ -643,9 +651,9 @@ describe('DatabaseService', () => {
           { key: 'token', value: 'two', protected: true },
         ],
       }),
-    ).toThrow('несколько раз');
+    ).rejects.toThrow('несколько раз');
 
-    expect(() =>
+    await expect(
       service.saveEntry({
         sessionId: created.sessionId,
         entryId,
@@ -659,7 +667,7 @@ describe('DatabaseService', () => {
         expires: false,
         customFields: [{ key: '   ', value: '', protected: false }],
       }),
-    ).toThrow('не может быть пустым');
+    ).rejects.toThrow('не может быть пустым');
     await service.closeDatabase(created.sessionId);
   }, 30_000);
 
@@ -674,7 +682,7 @@ describe('DatabaseService', () => {
     const groupId = created.groups[0]!.id;
 
     for (let index = 0; index < 4; index += 1) {
-      service.saveEntry({
+      await service.saveEntry({
         sessionId: created.sessionId,
         groupId,
         title: `Entry ${index}`,
@@ -689,8 +697,125 @@ describe('DatabaseService', () => {
       await service.saveDatabase(created.sessionId);
     }
 
-    const backups = (await readdir(backupDir)).filter((file) => file.endsWith('.kdbx'));
+    const [dbBackupDir] = await readdir(backupDir);
+    const backups = (await readdir(path.join(backupDir, dbBackupDir!))).filter((file) => file.endsWith('.kdbx'));
     expect(backups).toHaveLength(2);
     await service.closeDatabase(created.sessionId);
   }, 30_000);
+
+  it('queues a late edit and persists it before a requested lock', async () => {
+    const { root, service } = await createHarness();
+    const filePath = path.join(root, 'Concurrent.kdbx');
+    const password = 'PassDeck-Concurrent-2026!';
+    const created = await service.createDatabase({ path: filePath, password, name: 'Concurrent' });
+    const request = {
+      sessionId: created.sessionId, groupId: created.groups[0]!.id,
+      title: 'First', username: 'demo', password: 'dummy', url: '', notes: '',
+      tags: [], favorite: false, expires: false,
+    };
+    await service.saveEntry(request);
+
+    const started = deferred();
+    const release = deferred();
+    const save = KdbxOperations.prototype.save;
+    vi.spyOn(KdbxOperations.prototype, 'save').mockImplementationOnce(async (db) => {
+      started.resolve();
+      await release.promise;
+      return save(db);
+    });
+    const saving = service.saveDatabase(created.sessionId);
+    await started.promise;
+    const lateEdit = service.saveEntry({ ...request, title: 'Second' });
+    const locking = service.lockDatabase(created.sessionId);
+    release.resolve();
+    await saving;
+    expect((await lateEdit).dirty).toBe(true);
+    expect((await locking).locked).toBe(true);
+    const reopened = await service.unlockDatabase(created.sessionId, password);
+    expect(reopened.entries.map((entry) => entry.title).sort()).toEqual(['First', 'Second']);
+    await service.closeDatabase(created.sessionId);
+  });
+
+  it('refuses an external replacement during save and keeps unsaved edits hidden on lock', async () => {
+    const { root, service } = await createHarness();
+    const filePath = path.join(root, 'ConcurrentExternal.kdbx');
+    const password = 'PassDeck-External-2026!';
+    const created = await service.createDatabase({ path: filePath, password, name: 'Original' });
+    const change = await service.saveEntry({
+      sessionId: created.sessionId, groupId: created.groups[0]!.id,
+      title: 'Unsaved edit', username: 'demo', password: 'dummy', url: '', notes: '',
+      tags: [], favorite: false, expires: false,
+    });
+
+    const secondPath = path.join(root, 'ExternalCopy.kdbx');
+    const other = await service.createDatabase({
+      path: secondPath, password: 'Unrelated-Database-2026!', name: 'External',
+    });
+    const replacement = await readFile(secondPath);
+    const started = deferred();
+    const release = deferred();
+    const save = KdbxOperations.prototype.save;
+    vi.spyOn(KdbxOperations.prototype, 'save').mockImplementationOnce(async (db) => {
+      started.resolve();
+      await release.promise;
+      return save(db);
+    });
+    const saving = service.saveDatabase(created.sessionId);
+    const refused = expect(saving).rejects.toMatchObject({ code: 'EXTERNAL_CHANGE' });
+    await started.promise;
+    try {
+      await writeFile(filePath, replacement);
+    } finally {
+      release.resolve();
+    }
+    await refused;
+    expect(await readFile(filePath)).toEqual(replacement);
+    expect((await readdir(root)).some((name) => name.endsWith('.tmp'))).toBe(false);
+
+    await expect(service.lockDatabase(created.sessionId)).rejects.toMatchObject({
+      code: 'LOCKED_WITH_UNSAVED_CHANGES',
+    });
+    expect(service.getView(created.sessionId)).toMatchObject({ locked: true, dirty: true, entries: [] });
+    expect(() => service.revealPassword(created.sessionId, change.entries[0]!.id)).toThrow('заблокирована');
+    await expect(service.closeDatabase(created.sessionId)).rejects.toMatchObject({
+      code: 'LOCKED_WITH_UNSAVED_CHANGES',
+    });
+    await expect(service.unlockDatabase(created.sessionId, 'Unrelated-Database-2026!')).rejects.toMatchObject({
+      code: 'INVALID_PASSWORD',
+    });
+    expect((await service.unlockDatabase(created.sessionId, password)).entries[0]?.title).toBe('Unsaved edit');
+    await service.closeDatabase(other.sessionId);
+  });
+
+  it('rotates two same-named databases independently', async () => {
+    const { root, backupDir, service } = await createHarness();
+    for (const name of ['left', 'right']) {
+      const directory = path.join(root, name);
+      await mkdir(directory);
+      const view = await service.createDatabase({
+        path: path.join(directory, 'Vault.kdbx'), password: 'PassDeck-Backups-2026!', name,
+      });
+      for (let i = 0; i < 3; i += 1) {
+        await service.saveEntry({
+          sessionId: view.sessionId, groupId: view.groups[0]!.id, title: name + i,
+          username: '', url: '', notes: '', tags: [], favorite: false, expires: false,
+        });
+        await service.saveDatabase(view.sessionId);
+      }
+      await service.closeDatabase(view.sessionId);
+    }
+    const stored = await readdir(backupDir);
+    expect(stored).toHaveLength(2);
+    const databases = stored.map(async (folder) => {
+      const directory = path.join(backupDir, folder);
+      const files = await readdir(directory);
+      expect(files).toHaveLength(2);
+      const names = await Promise.all(files.map(async (file) =>
+        (await new KdbxOperations().load(path.join(directory, file), 'PassDeck-Backups-2026!')).meta.name,
+      ));
+      expect(new Set(names).size).toBe(1);
+      return names[0];
+    });
+    expect((await Promise.all(databases)).sort()).toEqual(['left', 'right']);
+  });
 });

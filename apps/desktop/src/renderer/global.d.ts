@@ -9,7 +9,7 @@ type TouchIdStatus = {
 type PassDeckTouchIdApi = {
   touchId: {
     status(filePath?: string): Promise<ApiResult<TouchIdStatus>>;
-    storePassword(filePath: string, password: string): Promise<ApiResult<null>>;
+    storePassword(sessionId: string, password: string): Promise<ApiResult<null>>;
     forget(filePath: string): Promise<ApiResult<null>>;
     open(filePath: string): Promise<ApiResult<DatabaseView>>;
     unlock(sessionId: string): Promise<ApiResult<DatabaseView>>;

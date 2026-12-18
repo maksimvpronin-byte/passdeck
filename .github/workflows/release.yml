@@ -1,0 +1,98 @@
+name: PassDeck release
+on:
+  push:
+    branches: ['release/**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  packages:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2025, platform: windows }
+          - { runner: macos-15, platform: macos }
+          - { runner: ubuntu-24.04, platform: linux }
+    runs-on: ${{ matrix.runner }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm install --global npm@11
+      - run: npm ci --no-audit --no-fund
+      - name: Install Electron before parallel tests
+        run: npm exec -- install-electron
+      - name: Verify version
+        run: node -e 'const v=require("./package.json").version; const d=require("./apps/desktop/package.json"); if(v!==d.version||v!==d.dependencies["@passdeck/shared"]||v!==require("./packages/shared/package.json").version||(process.env.GITHUB_REF_TYPE==="tag"&&process.env.GITHUB_REF_NAME!=="v"+v)) process.exit(1)'
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - if: runner.os == 'Windows'
+        run: npm run package:win
+      - if: runner.os == 'Windows'
+        run: npm run dist:win:msi -w @passdeck/desktop
+      - if: runner.os == 'Windows'
+        name: Verify installer
+        shell: pwsh
+        run: |
+          $v = node -p "require('./package.json').version"
+          $msi = (Get-Item "release/PassDeck-$v-windows-x64.msi").FullName
+          $args = '/i "{0}" /qn /norestart' -f $msi
+          $p = Start-Process msiexec.exe -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "MSI install failed: $($p.ExitCode)" }
+          if (-not (Test-Path (Join-Path $env:ProgramFiles 'PassDeck/PassDeck.exe'))) { throw 'PassDeck.exe was not installed' }
+          $args = '/x "{0}" /qn /norestart' -f $msi
+          $p = Start-Process msiexec.exe -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "MSI uninstall failed: $($p.ExitCode)" }
+      - if: runner.os == 'macOS'
+        run: npm run package:mac
+      - if: runner.os == 'Linux'
+        run: npm run package:linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: passdeck-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            release/*.msi
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+            release/*.deb
+  publish:
+    if: github.ref_type == 'tag'
+    needs: packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: passdeck-*
+          merge-multiple: true
+          path: packages
+      - name: Verify files and publish
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          files=("PassDeck-$version-windows-x64.msi" "PassDeck-$version-linux-amd64.deb")
+          for arch in arm64 x64; do
+            files+=("PassDeck-$version-$arch.dmg" "PassDeck-$version-$arch.zip")
+          done
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS.txt --verify-tag --title "PassDeck $GITHUB_REF_NAME" --notes "Windows x64 MSI, macOS arm64/x64 (ad hoc signed, not notarized), Linux amd64 DEB. The Windows portable EXE remains an Actions artifact."

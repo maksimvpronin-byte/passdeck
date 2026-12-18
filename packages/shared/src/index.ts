@@ -6,6 +6,7 @@ export interface AppSettings {
   accent: 'teal';
   uiScale: number;
   clipboardPasswordSeconds: number;
+  macAutoTypeEnabled: boolean;
   clipboardUsernameSeconds: number;
   autoLockMinutes: number;
   closeBehavior: 'quit' | 'tray';
@@ -191,5 +192,6 @@ export interface PassDeckApi {
   app: {
     quit(): Promise<ApiResult<null>>;
     lockAll(): Promise<ApiResult<null>>;
+    onLocked(listener: () => void): () => void;
   };
 }
